@@ -1,0 +1,21 @@
+==========================================
+   �ӯ���ֲ����� �����
+==========================================
+
+�����������...
+timeout: invalid time interval ‘/t’
+Try 'timeout --help' for more information.
+timeout: invalid time interval ‘/t’
+Try 'timeout --help' for more information.
+
+==========================================
+  ����ɹ�!
+==========================================
+timeout: invalid time interval ‘/t’
+Try 'timeout --help' for more information.
+���Զ����������
+
+�����ڿ���ʱ�ر�,�����ں�̨���С�
+�رշ��������� stop.bat
+timeout: invalid time interval ‘/t’
+Try 'timeout --help' for more information.

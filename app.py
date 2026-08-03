@@ -19,6 +19,14 @@ app.config["TEMPLATES_AUTO_RELOAD"] = True  # 修改模板后即时生效（无�
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0  # 页面/静态文件不缓存
 
 
+def _safe_print(*args, **kwargs):
+    """安全打印：兼容 pythonw 后台运行（无控制台时 print 会抛错）"""
+    try:
+        print(*args, **kwargs)
+    except Exception:
+        pass
+
+
 @app.after_request
 def _no_cache(resp):
     """禁止浏览器缓存页面，避免改版后仍看到旧页面"""
@@ -459,7 +467,7 @@ def _auto_refresh_loop():
         try:
             _refresh_all()
         except Exception as e:
-            print(f"[自动刷新] 失败: {e}")
+            _safe_print(f"[自动刷新] 失败: {e}")
         time.sleep(300)  # 每 5 分钟
 
 
@@ -506,14 +514,14 @@ def search():
 
 
 if __name__ == "__main__":
-    print("=" * 52)
+    _safe_print("=" * 52)
     print("  股票私人助手（建仓记录 + 自选 + 走势分析）")
     print("  本机访问:   http://127.0.0.1:5000")
     print("  局域网访问: http://<本机IP>:5000  (如 http://192.168.1.242:5000)")
     print("  数据存储: ", db.DB_PATH)
     print("  自动刷新行情：启动后立即刷新一次，之后每 5 分钟一次")
     print("  按 Ctrl+C 停止")
-    print("=" * 52)
+    _safe_print("=" * 52)
     # 后台自动刷新线程（启动即刷新 + 每5分钟），daemon 随主进程退出
     threading.Thread(target=_auto_refresh_loop, daemon=True).start()
     # host=0.0.0.0 监听所有网卡，允许局域网/虚拟网卡 IP 访问

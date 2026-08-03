@@ -1,11 +1,50 @@
 @echo off
-chcp 65001 >nul
 cd /d %~dp0
-echo ============================================
-echo   è‚¡ç¥¨å»ºä»“è®°å½•å¯è§†åŒ–é¡µé¢
-echo   æœ¬æœºè®¿é—®:   http://127.0.0.1:5000
-echo   å±€åŸŸç½‘è®¿é—®: http://æœ¬æœºIP:5000
-echo   å…³é—­æœ¬çª—å£å³åœæ­¢æœåŠ¡
-echo ============================================
-python app.py
+title å·Ó¯³Ö²ÖÖúÊÖ-Æô¶¯Æ÷
+echo ==========================================
+echo    å·Ó¯¡¤³Ö²ÖÖúÊÖ Æô¶¯Æ÷
+echo ==========================================
+echo.
+
+REM ¼ì²é·þÎñÊÇ·ñÒÑÔÚÔËÐÐ(5000¶Ë¿Ú)
+netstat -ano | findstr ":5000" | findstr "LISTENING" >nul 2>&1
+if %errorlevel%==0 goto running
+
+echo ÕýÔÚÆô¶¯·þÎñ...
+start "" pythonw app.py
+
+REM µÈ´ý¶Ë¿Ú¾ÍÐ÷(×î¶à15Ãë)
+set /a n=0
+:wait
+netstat -ano | findstr ":5000" | findstr "LISTENING" >nul 2>&1
+if %errorlevel%==0 goto ok
+set /a n+=1
+if %n% geq 15 goto fail
+%SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
+goto wait
+
+:ok
+echo.
+echo ==========================================
+echo   Æô¶¯³É¹¦!
+echo ==========================================
+%SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
+start http://127.0.0.1:5000
+echo ÒÑ×Ô¶¯´ò¿ªä¯ÀÀÆ÷¡£
+echo.
+echo ±¾´°¿Ú¿ÉËæÊ±¹Ø±Õ,·þÎñÔÚºóÌ¨ÔËÐÐ¡£
+echo ¹Ø±Õ·þÎñÇëÔËÐÐ stop.bat
+%SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul
+exit
+
+:running
+echo ·þÎñÒÑÔÚÔËÐÐ,Ö±½Ó´ò¿ªä¯ÀÀÆ÷...
+start http://127.0.0.1:5000
+%SystemRoot%\System32\timeout.exe /t 3 /nobreak >nul
+exit
+
+:fail
+echo.
+echo   Æô¶¯Ê§°Ü:Çë¼ì²é Python »·¾³»ò¶Ë¿ÚÕ¼ÓÃ
+echo.
 pause
