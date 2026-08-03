@@ -1,0 +1,38 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ===== 数据库（包含个人持仓数据，默认不提交）=====
+# 如需提交数据库，删除以下两行即可
+db/*.db
+db/*.db-journal
+db/*.db-wal
+db/*.db-shm
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+*.bak
+*.swp
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# ===== 操作系统 =====
+Thumbs.db
+Desktop.ini
+.DS_Store
