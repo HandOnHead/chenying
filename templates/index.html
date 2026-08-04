@@ -154,6 +154,8 @@
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 9px 14px; text-align: right; white-space: nowrap; }
   th { color: var(--text2); font-weight: 500; background: var(--panel2); position: sticky; top: 0; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--accent); }
   th:first-child, td:first-child { text-align: left; }
   th:nth-child(2), td:nth-child(2) { text-align: left; }
   tbody tr { border-top: 1px solid var(--border); cursor: pointer; }
@@ -282,6 +284,24 @@
     background: var(--bg-deep); border: 1px solid var(--border2); color: var(--text);
     padding: 6px 10px; border-radius: 8px; font-size: 13px; cursor: pointer;
   }
+
+  /* 加载遮罩 */
+  #loadingMask {
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(0,0,0,.45); backdrop-filter: blur(2px);
+    display: none; align-items: center; justify-content: center;
+  }
+  .loading-box {
+    background: var(--modal); border: 1px solid var(--border2); border-radius: 14px;
+    padding: 28px 40px; text-align: center; box-shadow: 0 10px 40px rgba(0,0,0,.5);
+  }
+  .spinner {
+    width: 38px; height: 38px; margin: 0 auto 14px;
+    border: 4px solid var(--border2); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .loading-box span { color: var(--text); font-size: 14px; letter-spacing: 1px; }
 </style>
 </head>
 <body>
@@ -492,6 +512,14 @@
 
 <div id="toast"></div>
 
+<!-- 加载遮罩（数据加载中，禁止其他操作，超时1分钟） -->
+<div id="loadingMask">
+  <div class="loading-box">
+    <div class="spinner"></div>
+    <span id="loadingText">数据加载中...</span>
+  </div>
+</div>
+
 <footer>
   <img src="/static/logo.png" alt="宸盈·持仓助手">
   <span>免责声明：本工具仅用于个人资产记录，非投资建议。行情数据源自第三方免费接口，存在延迟偏差；投资风险自担，交易决策请谨慎。</span>
@@ -499,7 +527,7 @@
 
 <script>
 const chart = echarts.init(document.getElementById('chartWrap'));
-const state = { positions: [], watchlist: [], chartCode: null, editing: null };
+const state = { positions: [], watchlist: [], chartCode: null, editing: null, realtime: {}, sort: { key: 'code', dir: 'asc' }, sortWatch: { key: 'code', dir: 'asc' } };
 const pager = { pos: { page: 1, size: 10 }, watch: { page: 1, size: 10 } };
 
 /* ---------- 通用 ---------- */
@@ -525,6 +553,29 @@ function sign(v, d = 2) {
   return (v > 0 ? '+' : '') + Number(v).toFixed(d);
 }
 
+/* ---------- 加载遮罩（加载中禁止操作，超时1分钟自动解除） ---------- */
+let loadingCount = 0;
+let loadingTimer = null;
+function showLoading(msg = '数据加载中...', timeoutMs = 60000) {
+  loadingCount++;
+  document.getElementById('loadingText').textContent = msg;
+  document.getElementById('loadingMask').style.display = 'flex';
+  clearTimeout(loadingTimer);
+  loadingTimer = setTimeout(() => {
+    loadingCount = 0;
+    document.getElementById('loadingMask').style.display = 'none';
+    toast('加载超时（超过 1 分钟），请检查网络后重试', 4000);
+  }, timeoutMs);
+}
+function hideLoading() {
+  if (loadingCount > 0) loadingCount--;
+  if (loadingCount <= 0) {
+    loadingCount = 0;
+    clearTimeout(loadingTimer);
+    document.getElementById('loadingMask').style.display = 'none';
+  }
+}
+
 /* ---------- 主题切换 ---------- */
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function applyTheme(t) {
@@ -535,6 +586,7 @@ function applyTheme(t) {
 
 /* ---------- 数据加载（表格始终最新行情，日期只筛建仓日期） ---------- */
 async function loadData(silent = false) {
+  if (!silent) showLoading('数据加载中...');   // 手动加载显示遮罩；静默同步不打扰
   try {
     const [pj, wj] = await Promise.all([
       api('/api/positions'),
@@ -545,7 +597,12 @@ async function loadData(silent = false) {
     if (!silent) { pager.pos.page = 1; pager.watch.page = 1; }
     renderSummary(pj.summary);
     renderTables();
-  } catch (e) { if (!silent) toast('加载失败: ' + e.message); }
+    loadRealtime();   // 拉取实时行情（刷新今日涨跌/最新价，失败不影响展示）
+  } catch (e) {
+    if (!silent) toast('加载失败: ' + e.message);
+  } finally {
+    if (!silent) hideLoading();
+  }
 }
 
 /* ---------- 汇总 ---------- */
@@ -558,6 +615,45 @@ function renderSummary(sum) {
   const t = document.getElementById('sToday');
   t.textContent = sign(sum.today_profit);
   t.className = 'value ' + cls(sum.today_profit);
+}
+
+/* 计算持仓展示值（实时数据优先：最新价/今日涨跌/收益/市值/盈亏/今日盈亏） */
+function computeDisplayRows(list) {
+  return list.map(p => {
+    const out = { ...p };
+    const rt = state.realtime[p.code];
+    if (rt && rt.price > 0) {
+      out.latest_close = rt.price;
+      out.latest_pct = rt.pct;
+      out.latest_time = rt.time;
+      const cost = p.buy_price * p.shares + (p.fee || 0);
+      out.value = +(rt.price * p.shares).toFixed(2);
+      out.profit = +(out.value - cost).toFixed(2);
+      out.gain = +((rt.price - p.buy_price) / p.buy_price * 100).toFixed(2);
+      // 今日盈亏 = (实时现价 - 昨收) × 股数（昨收来自实时接口，精确）
+      out.today_profit = rt.prev_close > 0 ? +((rt.price - rt.prev_close) * p.shares).toFixed(2) : null;
+    } else {
+      out.latest_time = p.latest_date || '';
+    }
+    return out;
+  });
+}
+
+/* 汇总卡片：基于实时数据重算（今日盈亏 = Σ(现价-昨收)×股数） */
+function updateSummary() {
+  const rows = computeDisplayRows(state.positions);
+  const totalValue = rows.reduce((s, r) => s + (r.value || 0), 0);
+  const totalProfit = rows.reduce((s, r) => s + (r.profit || 0), 0);
+  const tps = rows.filter(r => r.today_profit != null).map(r => r.today_profit);
+  const todayProfit = tps.length ? tps.reduce((a, b) => a + b, 0) : null;
+  document.getElementById('sCount').textContent = rows.length;
+  document.getElementById('sValue').textContent = fmt(totalValue);
+  const p = document.getElementById('sProfit');
+  p.textContent = sign(totalProfit);
+  p.className = 'value ' + cls(totalProfit);
+  const t = document.getElementById('sToday');
+  t.textContent = sign(todayProfit);
+  t.className = 'value ' + cls(todayProfit);
 }
 
 /* ---------- 模糊搜索（代码/名称/拼音首字母/全拼） ---------- */
@@ -659,7 +755,61 @@ const POS_COLS = [
   ['代码', 'code'], ['名称', 'name'], ['建仓日期', 'buy_date'], ['建仓价', 'buy_price'],
   ['股数', 'shares'], ['最新价', 'latest_close'], ['今日涨跌', 'latest_pct'],
   ['收益率', 'gain'], ['市值(元)', 'value'], ['盈亏(元)', 'profit'], ['持仓占比', 'weight'],
+  ['数据日期', 'latest_time'],
 ];
+// 可排序字段（表头点击切换升降序，单列生效）
+const SORTABLE = {
+  code: '代码', name: '名称', buy_date: '建仓日期', buy_price: '建仓价',
+  shares: '股数', latest_close: '最新价',
+  latest_pct: '今日涨跌', gain: '收益率', value: '市值(元)',
+  profit: '盈亏(元)', weight: '持仓占比', latest_time: '数据日期',
+};
+
+/* ---------- 实时行情（批量，5秒缓存） ---------- */
+async function loadRealtime() {
+  try {
+    const j = await api('/api/realtime');
+    state.realtime = j.results || {};
+    updateSummary();      // 汇总卡片用实时数据重算（今日盈亏等）
+    renderTables();
+  } catch (e) { /* 实时接口失败不影响展示（回退日K数据） */ }
+}
+
+/* ---------- 排序（持仓/自选各自独立，单列生效） ---------- */
+function sortBy(key, which = 'pos') {
+  const s = which === 'watch' ? state.sortWatch : state.sort;
+  if (s.key === key) s.dir = s.dir === 'asc' ? 'desc' : 'asc';
+  else { s.key = key; s.dir = 'asc'; }
+  if (which === 'watch') pager.watch.page = 1; else pager.pos.page = 1;
+  renderTables();
+}
+function sortRows(rows, sortState) {
+  const { key, dir } = sortState;
+  const mult = dir === 'asc' ? 1 : -1;
+  const cmp = (a, b) => {
+    let va = a[key], vb = b[key];
+    if (key === 'code') { va = parseInt(va, 10); vb = parseInt(vb, 10); }
+    const na = va === null || va === undefined || va === '' || (typeof va === 'number' && isNaN(va));
+    const nb = vb === null || vb === undefined || vb === '' || (typeof vb === 'number' && isNaN(vb));
+    if (na && nb) return 0;
+    if (na) return 1;
+    if (nb) return -1;
+    if (typeof va === 'string' || typeof vb === 'string') return String(va).localeCompare(String(vb)) * mult;
+    return (va - vb) * mult;
+  };
+  return [...rows].sort(cmp);
+}
+function renderSortableHead(headEl, cols, sortableMap, sortState, which) {
+  headEl.innerHTML = '<tr>' + cols.map(c => {
+    const label = c[0], key = c[1];
+    if (key in sortableMap) {
+      const isCur = sortState.key === key;
+      const arrow = isCur ? (sortState.dir === 'asc' ? ' ▲' : ' ▼') : '';
+      return `<th class="sortable" onclick="sortBy('${key}','${which}')">${label}${arrow}</th>`;
+    }
+    return `<th>${label}</th>`;
+  }).join('') + '<th>操作</th></tr>';
+}
 
 function renderTables() {
   renderPosTable();
@@ -671,7 +821,7 @@ function renderPosTable() {
   const status = document.getElementById('status').value;
   const head = document.getElementById('posHead');
   const body = document.getElementById('posBody');
-  head.innerHTML = '<tr>' + POS_COLS.map(c => `<th>${c[0]}</th>`).join('') + '<th>操作</th></tr>';
+  renderSortableHead(head, POS_COLS, SORTABLE, state.sort, 'pos');
 
   const filtered = state.positions.filter(p => {
     if (!matchStock(kw, p.code, p.name)) return false;
@@ -685,7 +835,16 @@ function renderPosTable() {
     return true;
   });
 
-  const pg = paginate(filtered, pager.pos);
+  // 计算展示值：有实时数据时用实时价/涨跌幅，并重算收益/市值/盈亏
+  const rows = computeDisplayRows(filtered);
+  // 持仓占比按展示市值重算（保证一致）
+  const totalV = rows.reduce((s, r) => s + (r.value || 0), 0);
+  rows.forEach(r => { r.weight = totalV ? +((r.value || 0) / totalV * 100).toFixed(2) : null; });
+
+  // 排序（单列生效，null 排最后）
+  const sorted = sortRows(rows, state.sort);
+
+  const pg = paginate(sorted, pager.pos);
   if (!pg.rows.length) {
     body.innerHTML = '<tr><td colspan="' + (POS_COLS.length + 1) + '" class="empty">暂无符合条件的数据</td></tr>';
     renderPager('pos', pg);
@@ -696,13 +855,14 @@ function renderPosTable() {
       const key = c[1], v = p[key];
       if (key === 'shares') return `<td class="num">${Number(v).toLocaleString()}</td>`;
       if (key === 'weight') return `<td class="num ${cls(v)}">${sign(v)}%</td>`;
-      if (key === 'latest_close') return `<td class="num">${fmt(v)} <span style="color:var(--text3);font-size:11px">${p.latest_date||''}</span></td>`;
+      if (key === 'latest_close') return `<td class="num">${fmt(v)}</td>`;
+      if (key === 'latest_time') return `<td class="num" style="color:var(--text3);font-size:11px">${v || '-'}</td>`;
       if (['latest_pct', 'gain'].includes(key)) return `<td class="num ${cls(v)}">${sign(v)}%</td>`;
       if (['value', 'profit'].includes(key)) return `<td class="num ${cls(key === 'profit' ? v : null)}">${fmt(v)}</td>`;
       return `<td class="num">${v ?? '-'}</td>`;
     }).join('');
     cells += `<td><div class="ops">
-      <button onclick="showChart('${p.code}')">走势</button>
+      <button onclick="showChart('${p.code}', true)">走势</button>
       <button onclick="openModal('position','${p.code}')">编辑</button>
       <button onclick="delPosition('${p.code}')">删除</button>
     </div></td>`;
@@ -711,25 +871,54 @@ function renderPosTable() {
   renderPager('pos', pg);
 }
 
+/* ---------- 自选表（实时逻辑 + 排序 + 数据日期列尾） ---------- */
+const WATCH_COLS = [
+  ['代码', 'code'], ['名称', 'name'], ['添加日期', 'added_date'],
+  ['最新价', 'latest_close'], ['今日涨跌', 'latest_pct'], ['数据日期', 'latest_time'],
+];
+const SORTABLE_WATCH = {
+  code: '代码', name: '名称', added_date: '添加日期',
+  latest_close: '最新价', latest_pct: '今日涨跌', latest_time: '数据日期',
+};
+
 function renderWatchTable() {
   const kw = document.getElementById('kw').value.trim().toLowerCase();
   const head = document.getElementById('watchHead');
   const body = document.getElementById('watchBody');
-  head.innerHTML = '<tr><th>代码</th><th>名称</th><th>添加日期</th><th>最新价</th><th>涨跌</th><th>操作</th></tr>';
+  renderSortableHead(head, WATCH_COLS, SORTABLE_WATCH, state.sortWatch, 'watch');
   const filtered = state.watchlist.filter(w => matchStock(kw, w.code, w.name));
 
-  const pg = paginate(filtered, pager.watch);
+  // 计算展示值：实时数据优先（与持仓同一逻辑）
+  const rows = filtered.map(w => {
+    const out = { ...w };
+    const rt = state.realtime[w.code];
+    if (rt && rt.price > 0) {
+      out.latest_close = rt.price;
+      out.latest_pct = rt.pct;
+      out.latest_time = rt.time;
+    } else {
+      out.latest_time = w.latest_date || '';
+    }
+    return out;
+  });
+  const sorted = sortRows(rows, state.sortWatch);
+
+  const pg = paginate(sorted, pager.watch);
   if (!pg.rows.length) {
-    body.innerHTML = '<tr><td colspan="6" class="empty">暂无自选股（点右上角"添加自选股"）</td></tr>';
+    body.innerHTML = '<tr><td colspan="' + (WATCH_COLS.length + 1) + '" class="empty">暂无自选股（点右上角"添加自选股"）</td></tr>';
     renderPager('watch', pg);
     return;
   }
   body.innerHTML = pg.rows.map(w => {
-    let cells = `<td class="num">${w.code}</td><td>${w.name}</td><td class="num">${w.added_date}</td>
-      <td class="num">${fmt(w.latest_close)}</td>
-      <td class="num ${cls(w.latest_pct)}">${sign(w.latest_pct)}%</td>`;
+    let cells = WATCH_COLS.map(c => {
+      const key = c[1], v = w[key];
+      if (key === 'latest_close') return `<td class="num">${fmt(v)}</td>`;
+      if (key === 'latest_pct') return `<td class="num ${cls(v)}">${sign(v)}%</td>`;
+      if (key === 'latest_time') return `<td class="num" style="color:var(--text3);font-size:11px">${v || '-'}</td>`;
+      return `<td class="num">${v ?? '-'}</td>`;
+    }).join('');
     cells += `<td><div class="ops">
-      <button onclick="showChart('${w.code}')">走势</button>
+      <button onclick="showChart('${w.code}', true)">走势</button>
       <button onclick="delWatch('${w.code}')">删除</button>
     </div></td>`;
     return `<tr data-code="${w.code}" onclick="rowClick(event,'${w.code}')">${cells}</tr>`;
@@ -907,7 +1096,7 @@ function bindChartPicker() {
     input.value = '';
     input.blur();
     drop.classList.remove('show');
-    showChart(code);
+    showChart(code, true);
   });
   document.addEventListener('click', e => {
     if (!e.target.closest('.stock-picker')) drop.classList.remove('show');
@@ -947,9 +1136,14 @@ function resetChartRange() {
 }
 
 /* ---- 渲染 ---- */
-async function showChart(code) {
+async function showChart(code, scrollTo = false) {
   state.chartCode = code;
   document.querySelectorAll('tr[data-code]').forEach(tr => tr.classList.toggle('active', tr.dataset.code === code));
+  if (scrollTo) {
+    // 点击"走势"时平滑滚动到走势图区域
+    const titleEl = document.getElementById('chartTitle');
+    titleEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
   const cr = chartRange();
   const q = new URLSearchParams(cr || {}).toString();
   document.getElementById('chartTitle').innerHTML = `走势图 <small>加载中…</small>`;
@@ -1134,6 +1328,7 @@ async function showChart(code) {
 async function doRefresh(silent = false) {
   const btn = document.getElementById('refreshBtn');
   btn.disabled = true; btn.textContent = '刷新中…';
+  if (!silent) showLoading('正在刷新行情数据，请稍候...');   // 手动刷新显示遮罩
   try {
     const j = await api('/api/refresh', { method: 'POST' });
     const list = j.results || [];
@@ -1151,6 +1346,7 @@ async function doRefresh(silent = false) {
     if (!silent) toast('刷新失败: ' + e.message);
   } finally {
     btn.disabled = false; btn.textContent = '🔄 刷新行情';
+    if (!silent) hideLoading();
   }
 }
 
@@ -1242,10 +1438,11 @@ async function savePosition() {
       toast('已更新');
     } else {
       await api('/api/positions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-      toast('已添加，自动刷新行情中…');
+      toast('已添加，正在刷新行情…');
     }
     closeModal('modalPosition');
-    await doRefresh(true);
+    await loadData();        // 立即刷新列表（回到第1页，新记录可见）
+    await doRefresh(true);   // 再后台刷新行情数据（失败不影响列表展示）
   } catch (e) { toast('保存失败: ' + e.message); }
 }
 
@@ -1259,9 +1456,10 @@ async function saveWatch() {
   if (!body.code) return toast('请填写股票代码');
   try {
     await api('/api/watchlist', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    toast('已添加自选股，自动刷新行情中…');
+    toast('已添加自选股，正在刷新行情…');
     closeModal('modalWatch');
-    await doRefresh(true);
+    await loadData();        // 立即刷新列表（新记录可见）
+    await doRefresh(true);   // 再后台刷新行情数据
   } catch (e) { toast('保存失败: ' + e.message); }
 }
 
@@ -1340,13 +1538,29 @@ loadData().then(() => {
 // 风险告知弹窗：每次进入/刷新都强制提示（不做跳过记忆）
 document.getElementById('riskModal').classList.add('show');
 
-// 每 5 分钟自动同步一次数据（后端同时也在自动刷新行情）
-setInterval(async () => {
+/* 自动同步：交易时段按股票数动态周期，非交易时段每 10 分钟低频 */
+function isTradingTime() {
+  const d = new Date();
+  const day = d.getDay();
+  if (day === 0 || day === 6) return false;   // 周六日
+  const t = d.getHours() * 60 + d.getMinutes();
+  return (t >= 9 * 60 + 30 && t <= 11 * 60 + 30) || (t >= 13 * 60 && t <= 15 * 60);
+}
+function syncInterval() {
+  const n = state.positions.length + state.watchlist.length;
+  if (n <= 100) return 60 * 1000;
+  if (n <= 300) return 180 * 1000;
+  if (n <= 500) return 300 * 1000;
+  return 600 * 1000;
+}
+async function autoSync() {
   try {
     await loadData(true);
     if (state.chartCode) showChart(state.chartCode);
   } catch (e) { /* 静默 */ }
-}, 5 * 60 * 1000);
+  setTimeout(autoSync, isTradingTime() ? syncInterval() : 10 * 60 * 1000);
+}
+setTimeout(autoSync, 60 * 1000);
 </script>
 </body>
 </html>

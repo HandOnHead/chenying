@@ -6,6 +6,8 @@
 说明：原计划用东方财富接口，但该机器上 push2his.eastmoney.com 被网络拦截
 （RemoteDisconnected），故改用腾讯为主、新浪为备。
 """
+import re
+
 import requests
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -124,14 +126,61 @@ def fetch_realtime(code):
     }
 
 
+def _format_rt_time(ts):
+    """腾讯时间戳 20260804151654 → 2026-08-04 15:16:54"""
+    ts = (ts or "").strip()
+    if len(ts) >= 14 and ts.isdigit():
+        return f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:{ts[12:14]}"
+    return ts
+
+
+def fetch_realtime_batch(codes, batch_size=120):
+    """腾讯批量实时行情（一次请求多只股票，超长自动分批）。
+    返回 {code: {"code","name","price","prev_close","pct","time"}, ...}，单批失败跳过"""
+    if not codes:
+        return {}
+    out = {}
+    for i in range(0, len(codes), batch_size):
+        batch = codes[i:i + batch_size]
+        symbols = ",".join(code_to_symbol(c) for c in batch)
+        try:
+            r = _get("https://qt.gtimg.cn/q=" + symbols,
+                     headers={**HEADERS, "Referer": "https://gu.qq.com"})
+            r.encoding = "gbk"
+            for m in re.finditer(r'v_\w+="([^"]*)"', r.text):
+                f = m.group(1).split("~")
+                if len(f) < 35 or not f[2]:
+                    continue
+                out[f[2]] = {
+                    "code": f[2],
+                    "name": f[1],
+                    "price": float(f[3]),
+                    "prev_close": float(f[4]),
+                    "pct": float(f[32]),
+                    "time": _format_rt_time(f[30]),
+                }
+        except Exception:
+            continue  # 单批失败跳过，不影响其他批次
+    return out
+
+
+def _decode_unicode_escapes(s):
+    """还原 \\uXXXX 转义为真实字符（smartbox 返回的名称可能是转义形式）"""
+    return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+
+
 def search_by_name(q, limit=10):
     """按名称/拼音/代码模糊搜索A股（腾讯 smartbox 搜索建议接口）。
     返回 [{"code","name","market"}, ...]，失败返回 []"""
     try:
         r = _get("https://smartbox.gtimg.cn/s3/",
                  params={"v": "2", "q": q, "t": "all"})
-        r.encoding = "gbk"
-        text = r.text.strip()
+        # 自动识别编码：优先 UTF-8，失败退回 GBK
+        try:
+            text = r.content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = r.content.decode("gbk", errors="replace")
+        text = text.strip()
         if not text.startswith("v_hint="):
             return []
         payload = text.split("=", 1)[1].strip().strip('"')
@@ -142,7 +191,7 @@ def search_by_name(q, limit=10):
                 continue
             market, code, name, _pinyin, typ = parts[0], parts[1], parts[2], parts[3], parts[4]
             if typ.startswith("GP-A") and code.isdigit() and len(code) == 6:
-                results.append({"code": code, "name": name, "market": market})
+                results.append({"code": code, "name": _decode_unicode_escapes(name), "market": market})
             if len(results) >= limit:
                 break
         return results

@@ -6,7 +6,8 @@
 """
 import sqlite3
 import threading
-from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
 
 from flask import Flask, jsonify, render_template, request
 
@@ -404,71 +405,121 @@ def delete_watch(code):
 INDEXES = [("SH000001", "上证指数"), ("399001", "深证成指")]
 
 
-def _refresh_all():
-    """刷新全部持仓+自选股 + 大盘指数的日K线（增量），单只失败不中断。
-    返回每只股票的结果列表。"""
+def _existing_name(code):
+    """查询持仓/自选中已有的股票名称；缺失或等于代码时返回 None"""
+    conn = db.get_conn()
+    try:
+        row = conn.execute("SELECT name FROM stock_positions WHERE code=?", (code,)).fetchone()
+        if not row:
+            row = conn.execute("SELECT name FROM stock_watchlist WHERE code=?", (code,)).fetchone()
+        if row and row[0] and row[0] != code:
+            return row[0]
+    finally:
+        conn.close()
+    return None
+
+
+def _refresh_one(code):
+    """刷新单只股票的日K线（并发工作单元）。返回该股票的结果字典。"""
+    item = {"code": code, "added": 0, "source": None, "error": None, "name": None}
+    try:
+        rows, source = stock_api.fetch_kline(code)
+        if not rows:
+            item["error"] = "行情接口均不可用"
+            return item
+        item["source"] = source
+        # 名称补全：大盘用固定名称；已有名称的不再查实时接口（省时）
+        idx_name = dict(INDEXES).get(code)
+        if idx_name:
+            item["name"] = idx_name
+        else:
+            item["name"] = _existing_name(code)
+            if not item["name"]:
+                try:
+                    rt = stock_api.fetch_realtime(code)
+                    item["name"] = rt["name"] if rt else None
+                except Exception:
+                    pass
+        if item["name"] and not (idx_name or _existing_name(code)):
+            # 名称刚补全且数据库缺失时，才写入
+            conn = db.get_conn()
+            try:
+                conn.execute(
+                    "UPDATE stock_positions SET name=? WHERE code=? AND (name IS NULL OR name='' OR name=code)",
+                    (item["name"], code))
+                conn.execute(
+                    "UPDATE stock_watchlist SET name=? WHERE code=? AND (name IS NULL OR name='' OR name=code)",
+                    (item["name"], code))
+                conn.commit()
+            finally:
+                conn.close()
+        # 增量：只入库比缓存更新的数据
+        max_date = db.get_max_date(code)
+        if max_date:
+            rows = [r for r in rows if r[0] > max_date]
+        if rows:
+            item["added"] = len(rows)
+            db.upsert_daily_prices(code, stock_api.calc_pct_change(rows))
+    except Exception as e:
+        item["error"] = str(e)[:100]
+    return item
+
+
+def _refresh_all(concurrency=16):
+    """并发刷新全部持仓+自选股 + 大盘指数的日K线（增量），单只失败不中断。
+    结果按原代码顺序返回。"""
     codes = _all_codes()
     index_codes = [c for c, _ in INDEXES if c not in codes]
     codes.extend(index_codes)
     if not codes:
         return []
 
-    results = []
-    for code in codes:
-        item = {"code": code, "added": 0, "source": None, "error": None, "name": None}
-        try:
-            rows, source = stock_api.fetch_kline(code)
-            if not rows:
-                item["error"] = "行情接口均不可用"
-                results.append(item)
-                continue
-            item["source"] = source
-            item["name"] = None
-            # 名称补全（大盘指数用固定名称）
-            idx_name = dict(INDEXES).get(code)
-            if idx_name:
-                item["name"] = idx_name
-            else:
-                try:
-                    rt = stock_api.fetch_realtime(code)
-                    item["name"] = rt["name"] if rt else None
-                except Exception:
-                    pass
-            if item["name"]:
-                conn = db.get_conn()
-                try:
-                    conn.execute(
-                        "UPDATE stock_positions SET name=? WHERE code=? AND (name IS NULL OR name='' OR name=code)",
-                        (item["name"], code))
-                    conn.execute(
-                        "UPDATE stock_watchlist SET name=? WHERE code=? AND (name IS NULL OR name='' OR name=code)",
-                        (item["name"], code))
-                    conn.commit()
-                finally:
-                    conn.close()
-            # 增量：只入库比缓存更新的数据
-            max_date = db.get_max_date(code)
-            if max_date:
-                rows = [r for r in rows if r[0] > max_date]
-            if rows:
-                item["added"] = len(rows)
-                db.upsert_daily_prices(code, stock_api.calc_pct_change(rows))
-        except Exception as e:
-            item["error"] = str(e)[:100]
-        results.append(item)
+    results = [None] * len(codes)
+    with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        futures = {ex.submit(_refresh_one, code): i for i, code in enumerate(codes)}
+        for fut in as_completed(futures):
+            results[futures[fut]] = fut.result()
     return results
 
 
+def _is_trading_time(now=None):
+    """A股交易时段：周一至周五 9:30-11:30、13:00-15:00"""
+    if now is None:
+        now = datetime.now()
+    if now.weekday() >= 5:  # 周六、周日
+        return False
+    t = now.hour * 60 + now.minute
+    return (9 * 60 + 30 <= t <= 11 * 60 + 30) or (13 * 60 <= t <= 15 * 60)
+
+
+def _refresh_interval(n):
+    """按股票数自动计算刷新周期（秒），保持请求量在安全线内（≤100 次/分钟）"""
+    if n <= 100:
+        return 60      # ≤100 只：每 1 分钟
+    if n <= 300:
+        return 180     # 100~300：每 3 分钟
+    if n <= 500:
+        return 300     # 300~500：每 5 分钟
+    return 600         # >500：每 10 分钟
+
+
 def _auto_refresh_loop():
-    """后台自动刷新：启动 3 秒后刷新一次，之后每 5 分钟一次（静默）。"""
+    """后台自动刷新：启动 3 秒后刷新一次（无论时段），之后仅在交易时段按股票数动态周期刷新。"""
     import time
     time.sleep(3)
+    try:
+        _refresh_all()   # 启动立即刷新一次（保证页面打开即有最新数据）
+    except Exception as e:
+        _safe_print(f"[自动刷新] 失败: {e}")
     while True:
+        # 每次循环按当前股票数重新计算周期（股票增多自动放慢，减少自动加快）
+        time.sleep(_refresh_interval(len(_all_codes())))
+        if not _is_trading_time():
+            continue     # 非交易时段跳过（数据不会变化）
         try:
             _refresh_all()
         except Exception as e:
             _safe_print(f"[自动刷新] 失败: {e}")
-        time.sleep(300)  # 每 5 分钟
 
 
 @app.route("/api/refresh", methods=["POST"])
@@ -477,6 +528,28 @@ def refresh():
     if not _all_codes():
         return jsonify({"error": "还没有任何持仓或自选股，请先添加"}), 400
     return jsonify({"results": _refresh_all(), "time": date.today().isoformat()})
+
+
+# 实时行情缓存（5秒内不重复请求腾讯，多人访问共享）
+_realtime_lock = threading.Lock()
+_realtime_cache = {"ts": 0.0, "data": {}}
+
+
+@app.route("/api/realtime")
+def realtime():
+    """批量实时行情（一次请求全部股票），5秒缓存。"""
+    import time as _t
+    codes = _all_codes()
+    if not codes:
+        return jsonify({"results": {}})
+    now = _t.time()
+    with _realtime_lock:
+        if now - _realtime_cache["ts"] < 5 and _realtime_cache["data"]:
+            return jsonify({"results": _realtime_cache["data"]})
+        data = stock_api.fetch_realtime_batch(codes)
+        _realtime_cache["ts"] = now
+        _realtime_cache["data"] = data
+    return jsonify({"results": data})
 
 
 @app.route("/api/history/<code>")
@@ -519,7 +592,7 @@ if __name__ == "__main__":
     print("  本机访问:   http://127.0.0.1:5000")
     print("  局域网访问: http://<本机IP>:5000  (如 http://192.168.1.242:5000)")
     print("  数据存储: ", db.DB_PATH)
-    print("  自动刷新行情：启动后立即刷新一次，之后每 5 分钟一次")
+    print("  自动刷新行情：启动立即刷新一次；交易时段(9:30-11:30/13:00-15:00)每 1 分钟一次")
     print("  按 Ctrl+C 停止")
     _safe_print("=" * 52)
     # 后台自动刷新线程（启动即刷新 + 每5分钟），daemon 随主进程退出
